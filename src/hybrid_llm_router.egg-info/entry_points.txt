@@ -1,0 +1,2 @@
+[console_scripts]
+router = router_cli.main:main

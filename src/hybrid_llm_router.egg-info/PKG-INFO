@@ -1,0 +1,137 @@
+Metadata-Version: 2.4
+Name: hybrid-llm-router
+Version: 0.1.0
+Summary: OpenAI-compatible hybrid LLM router with OpenRouter + Ollama
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: fastapi>=0.115.0
+Requires-Dist: uvicorn[standard]>=0.32.0
+Requires-Dist: httpx>=0.27.0
+Requires-Dist: pydantic-settings>=2.6.0
+Requires-Dist: prometheus-client>=0.21.0
+Requires-Dist: typer>=0.12.0
+Requires-Dist: rich>=13.0
+Requires-Dist: aiosqlite>=0.20.0
+Provides-Extra: dev
+Requires-Dist: pytest>=8.3.0; extra == "dev"
+Requires-Dist: pytest-asyncio>=0.24.0; extra == "dev"
+
+# Hybrid LLM Router
+
+An **OpenAI-compatible HTTP router** that picks a backend per request: **OpenRouter** (tiered models for simple / medium / complex tasks) or **local Ollama** when daily or monthly spend caps are hit. A **small OpenRouter model** (`OPENROUTER_CLASSIFIER_MODEL`) classifies each turn; **SQLite** stores conversations, routing decisions, and budget counters; **Prometheus** metrics power a **Grafana** dashboard (optional Docker stack).
+
+Typical mapping (all configurable via environment):
+
+- **Simple** → cheaper OpenRouter model (e.g. Llama-class)
+- **Medium** → mid-tier model (e.g. Gemini Flash)
+- **Complex** → stronger model (e.g. Gemini Pro)
+- **Budget exceeded** → all traffic to **local Ollama** (`OLLAMA_LOCAL_CHAT_MODEL`, e.g. Qwen 3.5)
+
+The API adds **`router_metadata`** and **`X-Router-*`** headers so clients (including the bundled CLI) can see where each request was routed.
+
+## Prerequisites
+
+- **Python 3.11+**
+- **[uv](https://docs.astral.sh/uv/)** for installs and scripts
+- **[Ollama](https://ollama.com/)** running locally **only if** you use daily/monthly budget caps and want **free local fallback** chat (`OLLAMA_LOCAL_CHAT_MODEL`)
+- **OpenRouter API key** for cloud tiers (set `OPENROUTER_API_KEY`)
+
+Optional:
+
+- **Docker** (Prometheus + Grafana via `docker compose`)
+
+## Local setup
+
+1. **Clone and enter the repo**
+
+   ```bash
+   cd cloud-project
+   ```
+
+2. **Create your environment file**
+
+   ```bash
+   cp .env.example .env
+   ```
+
+   Edit `.env` and set at least:
+
+   - `OPENROUTER_API_KEY`
+   - `OPENROUTER_CLASSIFIER_MODEL` (cheap/small slug for routing labels)
+   - If you use budget caps with local fallback: `OLLAMA_LOCAL_CHAT_MODEL` and a running Ollama (`ollama list`)
+
+   Adjust `OPENROUTER_MODEL_*` slugs if your OpenRouter catalog differs. Tune `PRICE_*` and `ROUTER_*_BUDGET_USD` so spend estimates and caps match how you bill.
+
+3. **Install dependencies**
+
+   ```bash
+   uv sync --extra dev
+   ```
+
+4. **(Optional)** If budget fallback uses Ollama, pull a chat model and set `OLLAMA_LOCAL_CHAT_MODEL` in `.env`.
+
+5. **Run the API**
+
+   ```bash
+   uv run router serve
+   ```
+
+   Defaults: `ROUTER_HOST` / `ROUTER_PORT` (see `.env.example`), SQLite DB at `ROUTER_DATABASE_PATH` (default `./router.db`).
+
+6. **Try the CLI** (with the server running)
+
+   **Interactive multi-turn chat** (keeps transcript locally; each turn can be routed to a different model):
+
+   ```bash
+   uv run router repl
+   ```
+
+   By default the REPL does **not** send OpenRouter reasoning controls (lower latency). Use `--reasoning medium` (or `low` / `high` / `minimal`) when you want models that support it to stream **thinking** before the **answer**. Each user message is classified via **`OPENROUTER_CLASSIFIER_MODEL`**, then the routed model runs (two OpenRouter calls when not on budget fallback). Inside the session: `/help`, `/new` (new id + clear history), `/clear`, `/quit`.
+
+   **Single-shot message:**
+
+   ```bash
+   uv run router chat "Explain what this router does in one sentence." --no-stream
+   uv run router chat "Harder puzzle" --reasoning medium
+   ```
+
+   Streaming is on by default; use `--no-stream` for a single JSON response. Override the API URL with `--base-url` on both commands.
+
+   Assistant text is **plain by default**. Use **`--markdown`** on `router chat` / `router repl`, or in the REPL run **`/markdown on`** (and **`/markdown off`** to turn off). Rich Markdown buffers the full reply when streaming, then renders once.
+
+## Useful endpoints
+
+| Endpoint | Purpose |
+|----------|---------|
+| `POST /v1/chat/completions` | OpenAI-style chat; optional JSON `reasoning` (OpenRouter) forwarded when the route uses OpenRouter; header `X-Conversation-Id` threads SQLite chat rows |
+| `GET /v1/models` | Lists logical / configured model ids |
+| `GET /metrics` | Prometheus scrape target |
+| `GET /health` | Liveness |
+
+Strict OpenAI clients may ignore unknown JSON keys; routing details are also duplicated in response headers.
+
+## Observability (Docker)
+
+With the router listening on **port 8000** on the host:
+
+```bash
+docker compose up -d
+```
+
+- **Prometheus**: http://localhost:9090 (scrapes `host.docker.internal:8000/metrics`; `docker-compose.yml` sets `extra_hosts` for Linux.)
+- **Grafana**: http://localhost:3000 (default login `admin` / `admin` from compose; change in production)
+
+Import or use the provisioned dashboard **Hybrid LLM Router** for request rate by backend, estimated cost, and latency panels.
+
+## Tests
+
+```bash
+uv run pytest -q
+```
+
+## Project layout (high level)
+
+- `src/router/` — FastAPI app, routing logic, classifier, backends, SQLite, metrics
+- `src/router_cli/` — `router` Typer CLI (`serve`, `chat`, `repl`) and thinking/reasoning display helpers
+- `observability/` — Prometheus config and Grafana provisioning
+- `tests/` — unit tests (no live LLM calls required)
